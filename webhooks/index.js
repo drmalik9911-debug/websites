@@ -121,11 +121,13 @@ http.createServer(function (req, res) {
 
     req.on('error', (err) => {
         console.error(err)
+        posthog?.captureException(err, { distinctId: DISTINCT_ID })
     }).on('data', function (data) {
         body.push(data)
     }).on('end', async () => {
         res.on('error', (err) => {
             console.error(err)
+            posthog?.captureException(err, { distinctId: DISTINCT_ID })
         })
 
         body = Buffer.concat(body).toString()
