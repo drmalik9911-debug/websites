@@ -11,6 +11,24 @@ const fs = require('fs')
 const path = require('path')
 const vuepress = require('vuepress')
 
+// No user identity exists here (callers are GitHub webhooks), so events use a service-level id.
+const DISTINCT_ID = 'webhooks-server'
+// Loading this module starts PostHog exception autocapture (uncaught exceptions and unhandled rejections)
+const posthog = require('./posthog')
+const { logger: phLogger, shutdownLogs } = require('./posthog-logs')
+
+// Flush queued events (with a bounded wait) before the process exits on a termination signal
+for (const signal of ['SIGINT', 'SIGTERM']) {
+    process.once(signal, async () => {
+        try {
+            await Promise.all([posthog?.shutdown(3000), shutdownLogs(3000)])
+        } catch (e) {
+            // never let analytics block exit
+        }
+        process.exit(0)
+    })
+}
+
 console.log(`Port: ${port}`)
 console.log(`Secret: ${secret}`)
 console.log(`CF_Email: ${cf_email}`)
@@ -25,7 +43,8 @@ async function buildVuePress(path) {
     return app.build()
 }
 
-async function purgeCloudflareCache(urls) {
+async function purgeCloudflareCache(urls, site) {
+    let failedBatches = 0
     for (let index = 0; index < urls.length; index += 30) {
         let sliced = urls.slice(index, index + 30 < urls.length ? urls.length : index + 30)
         try {
@@ -44,9 +63,16 @@ async function purgeCloudflareCache(urls) {
                 })
             console.log(JSON.stringify(res))
         } catch (e) {
+            failedBatches++
             console.log(JSON.stringify(e))
+            posthog?.captureException(e, { distinctId: DISTINCT_ID })
         }
     }
+    posthog?.capture({
+        distinctId: DISTINCT_ID,
+        event: 'cloudflare_cache_purged',
+        properties: { site, url_count: urls.size ?? urls.length, failed_batches: failedBatches }
+    })
 }
 
 function collectTargets(body) {
@@ -109,6 +135,11 @@ http.createServer(function (req, res) {
         if (process.env.NODE_ENV === 'production') {
             if (req.headers['x-hub-signature'] != sig) {
                 console.error(`bad request: ${req.headers['x-hub-signature']} rather than ${sig}`)
+                posthog?.capture({
+                    distinctId: DISTINCT_ID,
+                    event: 'webhook_signature_rejected',
+                    properties: { has_signature_header: Boolean(req.headers['x-hub-signature']) }
+                })
                 res.statusCode = 403
                 res.end()
                 return
@@ -142,21 +173,48 @@ http.createServer(function (req, res) {
         child.on('close', async (code) => {
             res.write(`Child process exited with code ${code}`)
             console.log(`Child process exited with code ${code}`)
+            phLogger.info('git pull finished', { exit_code: code, sites_requiring_rebuild: targets ? targets.size : 0 })
+            posthog?.capture({
+                distinctId: DISTINCT_ID,
+                event: 'git_pull_completed',
+                properties: { exit_code: code, sites_requiring_rebuild: targets ? targets.size : 0 }
+            })
 
             res.statusCode = 200
             res.end()
 
             for (const target of targets) {
                 console.log(`vuepress build ../${target}...`)
-                await buildVuePress(`../${target}`)
+                const buildStart = Date.now()
+                try {
+                    await buildVuePress(`../${target}`)
+                } catch (e) {
+                    console.error(e)
+                    phLogger.error('site rebuild failed', { site: target, duration_ms: Date.now() - buildStart })
+                    posthog?.captureException(e, { distinctId: DISTINCT_ID })
+                    posthog?.capture({
+                        distinctId: DISTINCT_ID,
+                        event: 'site_rebuild_completed',
+                        properties: { site: target, success: false, duration_ms: Date.now() - buildStart }
+                    })
+                    continue
+                }
+                posthog?.capture({
+                    distinctId: DISTINCT_ID,
+                    event: 'site_rebuild_completed',
+                    properties: { site: target, success: true, duration_ms: Date.now() - buildStart }
+                })
+                phLogger.info('site rebuild succeeded', { site: target, duration_ms: Date.now() - buildStart })
                 console.log(`purge Cloudflare cache...`)
 
                 let urls = collectUrls(target, `../${target}/.vuepress/dist`)
                 urls.forEach(value => {
                     console.log(`Url ${value} requires purge cache`)
                 })
-                await purgeCloudflareCache(urls)
+                await purgeCloudflareCache(urls, target)
             }
         })
     })
-}).listen(port);
+}).listen(port, () => {
+    phLogger.info('webhooks server listening', { port })
+});
